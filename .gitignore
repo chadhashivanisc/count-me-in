@@ -1,0 +1,6 @@
+venv/
+*.pt
+*.mp4
+*.avi
+results/
+__pycache__/
