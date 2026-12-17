@@ -4,9 +4,12 @@ import cv2
 import matplotlib.pyplot as plt
 from ultralytics import YOLO
 
-MODEL = "yolo26s.pt"
+MODEL = "yolo26m.pt"
+IMGSZ = 1280
 TRACKER = "my_tracker.yaml"
-LINE = 0.5          # line height: 0.5 = middle, 0.3 = higher, 0.8 = lower
+LINE = 0.5          # line height: 0.5 = middle
+ZONE = 0.03         # dead zone above and below the line (share of height)
+SMOOTH = 5          # average of the last 5 positions
 SAVE_VIDEO = True
 
 os.makedirs("results", exist_ok=True)
@@ -23,10 +26,12 @@ if SAVE_VIDEO:
     out = cv2.VideoWriter("results/count.mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
 t = max(1, w // 800)
 scale = 1280 / w
-ly = int(LINE * h)
 
-last_y = {}
-counted = set()
+ly = int(LINE * h)
+zone = int(ZONE * h)
+
+ys = {}         # id -> recent y positions
+state = {}      # id -> "up" or "down"
 count_in = 0
 count_out = 0
 events = []
@@ -38,7 +43,7 @@ while True:
     if not ok:
         break
 
-    r = model.track(frame, classes=[0], conf=0.2, imgsz=960, max_det=1000,
+    r = model.track(frame, classes=[0], conf=0.2, imgsz=IMGSZ, max_det=1000,
                     tracker=TRACKER, persist=True, device=0, verbose=False)[0]
 
     if r.boxes.id is not None:
@@ -46,22 +51,35 @@ while True:
             x1, y1, x2, y2 = map(int, box)
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
-            if pid in last_y and pid not in counted:
-                if last_y[pid] < ly <= cy:
-                    count_in += 1
-                    counted.add(pid)
-                    events.append({"sec": round(n / fps, 2), "id": pid, "dir": "in"})
-                elif cy < ly <= last_y[pid]:
-                    count_out += 1
-                    counted.add(pid)
-                    events.append({"sec": round(n / fps, 2), "id": pid, "dir": "out"})
-            last_y[pid] = cy
+            ys.setdefault(pid, []).append(cy)
+            ys[pid] = ys[pid][-SMOOTH:]
+            y = sum(ys[pid]) / len(ys[pid])
 
-            color = (0, 0, 255) if pid in counted else (0, 255, 0)
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, t)
-            cv2.circle(frame, (cx, cy), 3 * t, color, -1)
+            # only decide when clearly outside the dead zone
+            if y < ly - zone:
+                now = "up"
+            elif y > ly + zone:
+                now = "down"
+            else:
+                now = state.get(pid)
+
+            before = state.get(pid)
+            if before == "up" and now == "down":
+                count_in += 1
+                events.append({"sec": round(n / fps, 2), "id": pid, "dir": "in"})
+            elif before == "down" and now == "up":
+                count_out += 1
+                events.append({"sec": round(n / fps, 2), "id": pid, "dir": "out"})
+            if now:
+                state[pid] = now
+
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), t)
+            cv2.circle(frame, (cx, int(y)), 3 * t, (0, 0, 255), -1)
 
     cv2.line(frame, (0, ly), (w, ly), (0, 255, 255), 3 * t)
+    cv2.line(frame, (0, ly - zone), (w, ly - zone), (0, 200, 200), t)
+    cv2.line(frame, (0, ly + zone), (w, ly + zone), (0, 200, 200), t)
+
     text = f"IN: {count_in}   OUT: {count_out}   TOTAL: {count_in + count_out}"
     cv2.rectangle(frame, (0, 0), (w, 40 * t), (0, 0, 0), -1)
     cv2.putText(frame, text, (10, 28 * t), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * t, (255, 255, 255), t)
@@ -76,7 +94,7 @@ while True:
         print(f"frame {n}/{total}")
 
     cv2.imshow("counting (q to stop)", cv2.resize(frame, None, fx=scale, fy=scale))
-    if cv2.waitKey(30) & 0xFF == ord("q"):
+    if cv2.waitKey(1) & 0xFF == ord("q"):
         break
     n += 1
 
@@ -98,7 +116,7 @@ plt.plot(sec, [r["in"] for r in rows], label=f"in ({count_in})", color="steelblu
 plt.plot(sec, [r["out"] for r in rows], label=f"out ({count_out})", color="gray")
 plt.xlabel("time (s)")
 plt.ylabel("people counted")
-plt.title("People crossing the line")
+plt.title(f"People crossing the line ({MODEL}, imgsz {IMGSZ})")
 plt.legend()
 plt.tight_layout()
 plt.savefig("results/count.png", dpi=150)
